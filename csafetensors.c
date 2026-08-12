@@ -1268,6 +1268,13 @@ const char *csafetensors_dtype_name(csafetensors_dtype_t dtype) {
     }
 }
 
+/* Returns the number of elements in `tensor`.
+ *
+ * On a wrapped (overflowed) shape product the function returns 0, which used
+ * to be indistinguishable from a legitimately empty tensor (a shape containing
+ * a 0). That let a wrapped product (e.g. [2^32, 2^32] -> 0) skip every bounds
+ * check in csafetensors_validate(). Callers that must tell the two apart use
+ * csafetensors_tensor_size_checked(), which inspects the shape dimensions. */
 size_t csafetensors_shape_size(const csafetensors_tensor_t *tensor) {
     if (!tensor) return 0;
     if (tensor->n_dims == 0) return 1; /* scalar */
@@ -1275,9 +1282,37 @@ size_t csafetensors_shape_size(const csafetensors_tensor_t *tensor) {
     size_t size = 1;
     for (size_t i = 0; i < tensor->n_dims; i++) {
         if (tensor->shape[i] == 0) return 0; /* empty tensor */
-        size *= tensor->shape[i];
+        if (__builtin_mul_overflow(size, tensor->shape[i], &size)) return 0; /* overflow */
     }
     return size;
+}
+
+/* True if `tensor` is genuinely empty (a shape dimension is 0), as opposed to
+ * a shape product that overflowed to 0. */
+static bool csafetensors_tensor_is_genuinely_empty(const csafetensors_tensor_t *t) {
+    if (!t) return false;
+    for (size_t i = 0; i < t->n_dims; i++) {
+        if (t->shape[i] == 0) return true;
+    }
+    return false;
+}
+
+/* Compute the tensor byte size (dtype_size * shape_size) with overflow
+ * detection. Returns true on success (product written to `out`), false on
+ * overflow. A genuinely empty tensor yields 0 with success. */
+static bool csafetensors_tensor_size_checked(const csafetensors_tensor_t *t,
+                                             size_t *out) {
+    size_t shape_size = csafetensors_shape_size(t);
+    if (shape_size == 0) {
+        if (csafetensors_tensor_is_genuinely_empty(t) || t->n_dims == 0) {
+            *out = 0;
+            return true; /* genuinely empty / scalar */
+        }
+        return false; /* overflowed to 0 */
+    }
+    size_t dtype_size = csafetensors_dtype_size(t->dtype);
+    if (__builtin_mul_overflow(dtype_size, shape_size, out)) return false;
+    return true;
 }
 
 bool csafetensors_validate(const csafetensors_t *st) {
@@ -1299,9 +1334,16 @@ bool csafetensors_validate(const csafetensors_t *st) {
             return false;
         }
 
-        size_t tensor_size = csafetensors_dtype_size(t->dtype) * csafetensors_shape_size(t);
-        if (tensor_size == 0) continue; /* empty tensor is OK */
+        size_t tensor_size;
+        if (!csafetensors_tensor_size_checked(t, &tensor_size)) {
+            snprintf((char *)st->error_msg, sizeof(st->error_msg),
+                     "Tensor '%s': shape size overflow", t->name);
+            return false;
+        }
 
+        /* Offset bounds and size equality must hold even for a legitimately
+         * empty tensor, so do NOT skip them on size == 0. A wrapped product
+         * used to land here as size == 0 and skip these checks. */
         if (t->data_offset_end > data_size) {
             snprintf((char *)st->error_msg, sizeof(st->error_msg),
                      "Tensor '%s': data offset exceeds buffer size", t->name);
